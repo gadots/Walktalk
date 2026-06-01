@@ -965,8 +965,25 @@ final class AppState: ObservableObject, @unchecked Sendable {
         return trimmed.isEmpty ? apiKey : trimmed
     }
 
-    func makeTranscriptionService() throws -> TranscriptionService {
-        try TranscriptionService(
+    /// When true, Walktalk transcribes on-device with WhisperKit instead of
+    /// calling a cloud provider. Defaults to true so the app is local-first.
+    /// Has no effect in the legacy raw-`swiftc` build where WhisperKit isn't
+    /// linked — there it always falls back to the cloud `TranscriptionService`.
+    var useLocalEngine: Bool {
+        if UserDefaults.standard.object(forKey: "walktalk_use_local_engine") == nil { return true }
+        return UserDefaults.standard.bool(forKey: "walktalk_use_local_engine")
+    }
+
+    func makeTranscriptionService() throws -> any AudioTranscribing {
+        #if canImport(WhisperKit)
+        if useLocalEngine {
+            return LocalTranscriptionEngine(
+                modelName: UserDefaults.standard.string(forKey: "walktalk_local_model") ?? "",
+                language: resolvedTranscriptionLanguage
+            )
+        }
+        #endif
+        return try TranscriptionService(
             apiKey: resolvedTranscriptionAPIKey,
             baseURL: resolvedTranscriptionBaseURL,
             transcriptionModel: transcriptionModel,
@@ -2418,7 +2435,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
     /// strict order to avoid paying for both when realtime succeeds.
     private static func resolveRawTranscript(
         realtimeService: RealtimeTranscriptionService?,
-        fileService: TranscriptionService,
+        fileService: any AudioTranscribing,
         fileURL: URL
     ) async throws -> String {
         if let realtimeService {
@@ -2754,6 +2771,13 @@ final class AppState: ObservableObject, @unchecked Sendable {
 
     private func startRealtimeStreamingIfEnabled() {
         guard realtimeStreamingEnabled else { return }
+        // Realtime streaming is a cloud-only path. When the local on-device
+        // engine is active, skip it so dictation stays 100% local (the
+        // file-based local transcription runs on release instead).
+        guard !useLocalEngine else {
+            os_log(.info, log: recordingLog, "realtime streaming skipped — local engine is active")
+            return
+        }
         let trimmedBase = resolvedTranscriptionBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedBase.isEmpty else {
             os_log(.info, log: recordingLog, "realtime streaming requested but base URL is empty — skipping")
