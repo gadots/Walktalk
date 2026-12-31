@@ -13,7 +13,7 @@ equipo. Una alternativa libre a WisprFlow / Superwhisper.
 ## Estado
 
 - **M0 — Fork & rebrand:** ✅ hecho. Compila y corre en Mac.
-- **M1 — Transcripción local (WhisperKit):** 🚧 código escrito, falta compilar/verificar en Mac.
+- **M1 — Transcripción local (WhisperKit):** 🚧 compila en CI (macOS, WhisperKit 0.18); falta verificar en una Mac real.
 - **M2 — Cleanup local · M3 — Pulido · M4 — Android (IME):** pendiente.
 
 Ver `docs/RESEARCH.md` (ingeniería inversa y decisión) y `docs/ARCHITECTURE.md`
