@@ -36,7 +36,7 @@ jobs:
         run: |
           plutil -replace CFBundleShortVersionString -string "${{ steps.version.outputs.version }}" Info.plist
           plutil -replace CFBundleVersion -string "${{ github.run_number }}" Info.plist
-          plutil -replace FreeFlowBuildTag -string "${{ steps.version.outputs.build_tag }}" Info.plist
+          plutil -replace WalktalkBuildTag -string "${{ steps.version.outputs.build_tag }}" Info.plist
 
       - name: Install build tools
         run: brew install create-dmg fileicon

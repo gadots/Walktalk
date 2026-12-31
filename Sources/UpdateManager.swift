@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import Security
 
 // MARK: - Data Models
 
@@ -10,6 +11,8 @@ struct GitHubRelease: Decodable {
     let htmlUrl: String
     let publishedAt: String
     let assets: [GitHubReleaseAsset]
+    var draft: Bool? = nil
+    var prerelease: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
         case tagName = "tag_name"
@@ -18,6 +21,8 @@ struct GitHubRelease: Decodable {
         case htmlUrl = "html_url"
         case publishedAt = "published_at"
         case assets
+        case draft
+        case prerelease
     }
 }
 
@@ -167,7 +172,22 @@ final class UpdateManager: ObservableObject {
         set { UserDefaults.standard.set(newValue, forKey: "updateLastPostTranscriptionReminderDate") }
     }
 
-    private let releasesURL = URL(string: "https://api.github.com/repos/zachlatta/freeflow/releases?per_page=100")!
+    /// GitHub repository whose releases are offered as updates. Read from
+    /// Info.plist (`WalktalkUpdateRepo`) so forks can point at their own repo;
+    /// it must never be upstream freeflow, whose builds would replace Walktalk.
+    nonisolated static let updateRepository: String = {
+        let configured = (Bundle.main.object(forInfoDictionaryKey: "WalktalkUpdateRepo") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return configured.isEmpty ? "gadots/Walktalk" : configured
+    }()
+
+    /// Info.plist key stamped by the release workflows with the build's tag.
+    nonisolated static let buildTagInfoKey = "WalktalkBuildTag"
+
+    /// Exact asset name the release workflow attaches.
+    nonisolated static let releaseAssetName = "Walktalk.dmg"
+
+    private let releasesURL = URL(string: "https://api.github.com/repos/\(UpdateManager.updateRepository)/releases?per_page=100")!
     private let stabilityBufferDays: TimeInterval = 3
     private let checkIntervalSeconds: TimeInterval = 7 * 24 * 60 * 60 // 7 days
     private let postTranscriptionReminderInterval: TimeInterval = 24 * 60 * 60 // 1 day
@@ -213,7 +233,7 @@ final class UpdateManager: ObservableObject {
 
     @MainActor
     func checkForUpdates(userInitiated: Bool) async {
-        let currentBuildTag = Bundle.main.infoDictionary?["FreeFlowBuildTag"] as? String
+        let currentBuildTag = Bundle.main.infoDictionary?[Self.buildTagInfoKey] as? String
         let currentVersionString = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
 
         // Dev builds (no embedded tag): skip auto-checks, but allow manual checks
@@ -332,6 +352,8 @@ final class UpdateManager: ObservableObject {
 
     private func releaseCandidates(from releases: [GitHubRelease]) -> [SemanticRelease] {
         releases.compactMap { release in
+            // Drafts and GitHub prereleases are never offered to users.
+            guard release.draft != true, release.prerelease != true else { return nil }
             guard let version = SemanticVersion(release.tagName),
                   let publishedDate = releasePublishedDate(from: release.publishedAt) else {
                 return nil
@@ -697,14 +719,14 @@ final class UpdateManager: ObservableObject {
     }
 
     func downloadAndInstall(release: GitHubRelease) {
-        guard let dmgAsset = release.assets.first(where: { $0.name.hasSuffix(".dmg") }) else {
-            if let url = URL(string: release.htmlUrl) {
+        guard let dmgAsset = release.assets.first(where: { $0.name == Self.releaseAssetName }),
+              let downloadURL = URL(string: dmgAsset.browserDownloadUrl),
+              Self.isTrustedDownloadURL(downloadURL) else {
+            if let url = URL(string: release.htmlUrl), Self.isTrustedDownloadURL(url) {
                 NSWorkspace.shared.open(url)
             }
             return
         }
-
-        guard let downloadURL = URL(string: dmgAsset.browserDownloadUrl) else { return }
 
         activeDownloadTask?.cancel()
         activeDownloadTask = Task {
@@ -712,9 +734,62 @@ final class UpdateManager: ObservableObject {
         }
     }
 
+    /// Updates are only downloaded over HTTPS from GitHub.
+    nonisolated static func isTrustedDownloadURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https", let host = url.host?.lowercased() else { return false }
+        return host == "github.com" || host == "objects.githubusercontent.com"
+            || host == "release-assets.githubusercontent.com"
+    }
+
+    /// Refuses a staged update unless it is the same app (bundle identifier)
+    /// and its code signature satisfies the running app's designated
+    /// requirement, i.e. it was signed by the same developer. Ad-hoc or
+    /// unsigned builds therefore never accept an update.
+    nonisolated static func verifyStagedApp(at stagedApp: URL) throws {
+        func fail(_ message: String) -> NSError {
+            NSError(domain: "UpdateManager", code: 10, userInfo: [NSLocalizedDescriptionKey: message])
+        }
+
+        guard let stagedBundleID = Bundle(url: stagedApp)?.bundleIdentifier,
+              let currentBundleID = Bundle.main.bundleIdentifier,
+              stagedBundleID == currentBundleID else {
+            throw fail("The downloaded app is not \(AppName.displayName).")
+        }
+
+        var selfCode: SecCode?
+        var selfStaticCode: SecStaticCode?
+        var requirement: SecRequirement?
+        guard SecCodeCopySelf([], &selfCode) == errSecSuccess, let selfCode,
+              SecCodeCopyStaticCode(selfCode, [], &selfStaticCode) == errSecSuccess, let selfStaticCode,
+              SecCodeCopyDesignatedRequirement(selfStaticCode, [], &requirement) == errSecSuccess, let requirement else {
+            throw fail("Could not read this app's code signature, so the update can't be verified.")
+        }
+
+        var stagedCode: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(stagedApp as CFURL, [], &stagedCode) == errSecSuccess, let stagedCode else {
+            throw fail("Could not read the downloaded app's code signature.")
+        }
+
+        let flags = SecCSFlags(rawValue: UInt32(kSecCSCheckAllArchitectures | kSecCSStrictValidate | kSecCSCheckNestedCode))
+        var validationError: Unmanaged<CFError>?
+        let status = SecStaticCodeCheckValidityWithErrors(stagedCode, flags, requirement, &validationError)
+        guard status == errSecSuccess else {
+            let detail = validationError?.takeRetainedValue().localizedDescription ?? "status \(status)"
+            throw fail("The downloaded update failed the code signature check (\(detail)).")
+        }
+    }
+
+    /// The app can only be replaced in place when it isn't running from App
+    /// Translocation or a mounted disk image and its folder is writable.
+    nonisolated static func canReplaceApp(at path: String) -> Bool {
+        if path.contains("/AppTranslocation/") || path.hasPrefix("/Volumes/") { return false }
+        let parent = (path as NSString).deletingLastPathComponent
+        return FileManager.default.isWritableFile(atPath: parent)
+    }
+
     private func performUpdate(downloadURL: URL, expectedSize: Int) async {
         let fm = FileManager.default
-        let tempDir = fm.temporaryDirectory.appendingPathComponent("freeflow-update-\(UUID().uuidString)")
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("walktalk-update-\(UUID().uuidString)")
 
         do {
             try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -723,7 +798,7 @@ final class UpdateManager: ObservableObject {
             return
         }
 
-        let dmgPath = tempDir.appendingPathComponent("FreeFlow.dmg")
+        let dmgPath = tempDir.appendingPathComponent(Self.releaseAssetName)
 
         // MARK: Download phase
         updateStatus = .downloading
@@ -825,10 +900,17 @@ final class UpdateManager: ObservableObject {
             }
 
             // Copy app to staging directory
-            let stagingDir = fm.temporaryDirectory.appendingPathComponent("freeflow-staged-\(UUID().uuidString)")
+            let stagingDir = fm.temporaryDirectory.appendingPathComponent("walktalk-staged-\(UUID().uuidString)")
             try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
             let stagedApp = stagingDir.appendingPathComponent(appBundle.lastPathComponent)
             try fm.copyItem(at: appBundle, to: stagedApp)
+
+            do {
+                try Self.verifyStagedApp(at: stagedApp)
+            } catch {
+                try? fm.removeItem(at: stagingDir)
+                throw error
+            }
 
             // Clean up DMG (detach happens in defer above, delete temp dir)
             try? fm.removeItem(at: tempDir)
@@ -846,7 +928,7 @@ final class UpdateManager: ObservableObject {
     nonisolated private func mountDMG(at path: URL) throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
-        process.arguments = ["attach", path.path, "-nobrowse", "-noverify", "-noautoopen", "-plist"]
+        process.arguments = ["attach", path.path, "-nobrowse", "-noautoopen", "-plist"]
 
         let pipe = Pipe()
         process.standardOutput = pipe
@@ -885,6 +967,11 @@ final class UpdateManager: ObservableObject {
 
     private func replaceAndRelaunch(stagedApp: URL, stagingDir: URL) {
         let currentAppPath = Bundle.main.bundlePath
+        guard Self.canReplaceApp(at: currentAppPath) else {
+            try? FileManager.default.removeItem(at: stagingDir)
+            updateStatus = .error("\(AppName.displayName) can't update itself from this location. Move it to your Applications folder and try again.")
+            return
+        }
         let pid = String(ProcessInfo.processInfo.processIdentifier)
         let backupPath = currentAppPath + ".bak"
 
@@ -894,7 +981,7 @@ final class UpdateManager: ObservableObject {
         let script = """
         while kill -0 "$1" 2>/dev/null; do sleep 0.2; done
         mv "$2" "$5" && mv "$3" "$2" && open "$2" && rm -rf "$4" "$5" \
-            || { mv "$5" "$2" 2>/dev/null; exit 1; }
+            || { if [ -e "$5" ]; then rm -rf "$2"; mv "$5" "$2"; open "$2"; fi; exit 1; }
         """
 
         let process = Process()

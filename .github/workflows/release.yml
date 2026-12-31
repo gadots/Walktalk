@@ -34,7 +34,7 @@ jobs:
         run: |
           plutil -replace CFBundleShortVersionString -string "${{ steps.version.outputs.version }}" Info.plist
           plutil -replace CFBundleVersion -string "${{ github.run_number }}" Info.plist
-          plutil -replace FreeFlowBuildTag -string "${{ steps.version.outputs.tag }}" Info.plist
+          plutil -replace WalktalkBuildTag -string "${{ steps.version.outputs.tag }}" Info.plist
 
       - name: Build release notes from changelog
         id: release_notes
