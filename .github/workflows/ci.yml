@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  pull_request:
+    paths:
+      - "Sources/**"
+      - "Tests/**"
+      - "Package.swift"
+      - "Package.resolved"
+      - "Makefile"
+      - "Info.plist"
+      - "Walktalk.entitlements"
+      - ".github/workflows/ci.yml"
+  push:
+    branches:
+      - main
+      - claude/whisper-workflow-research-AXmVZ
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  swiftpm:
+    name: Build and test
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Toolchain
+        run: |
+          sudo xcode-select -s /Applications/Xcode_16.4.app 2>/dev/null || true
+          xcodebuild -version
+          swift --version
+
+      - name: Cache SwiftPM
+        uses: actions/cache@v4
+        with:
+          path: .build
+          key: spm-${{ runner.os }}-${{ hashFiles('Package.swift', 'Package.resolved') }}
+          restore-keys: spm-${{ runner.os }}-
+
+      - name: Build
+        run: swift build
+
+      - name: Check WhisperKit is linked
+        run: |
+          BIN="$(swift build --show-bin-path)/Walktalk"
+          if ! nm "$BIN" | grep -q WhisperKit; then
+            echo "WhisperKit symbols not found in $BIN" >&2
+            exit 1
+          fi
+
+      - name: Test
+        run: swift test
+
+      # Same Mac, one job: macOS runners are scarce, so the legacy cloud-only
+      # build (raw swiftc, no WhisperKit) runs here instead of in a 2nd job.
+      - name: Legacy cloud build (make, ad-hoc signed)
+        run: make CODESIGN_IDENTITY=-
