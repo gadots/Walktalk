@@ -26,9 +26,9 @@ concurrency:
 
 jobs:
   swiftpm:
-    name: Build and test (WhisperKit, SwiftPM)
+    name: Build and test
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
@@ -61,14 +61,7 @@ jobs:
       - name: Test
         run: swift test
 
-  legacy-make:
-    name: Legacy cloud build (make)
-    runs-on: macos-15
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Build with ad-hoc signing
+      # Same Mac, one job: macOS runners are scarce, so the legacy cloud-only
+      # build (raw swiftc, no WhisperKit) runs here instead of in a 2nd job.
+      - name: Legacy cloud build (make, ad-hoc signed)
         run: make CODESIGN_IDENTITY=-
