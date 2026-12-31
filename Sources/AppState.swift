@@ -974,6 +974,31 @@ final class AppState: ObservableObject, @unchecked Sendable {
         return UserDefaults.standard.bool(forKey: "walktalk_use_local_engine")
     }
 
+    /// True when dictation is actually transcribed on-device: the local engine
+    /// is selected AND WhisperKit is linked into this build.
+    var isLocalEngineActive: Bool {
+        #if canImport(WhisperKit)
+        return useLocalEngine
+        #else
+        return false
+        #endif
+    }
+
+    /// Opt-in: when transcribing on-device, still send transcripts and app
+    /// context to the cloud LLM for cleanup. Off by default so local mode
+    /// stays local.
+    var cloudCleanupEnabled: Bool {
+        UserDefaults.standard.bool(forKey: "walktalk_cloud_cleanup_enabled")
+    }
+
+    /// Whether this dictation may use the cloud LLM (post-processing, edit
+    /// mode and screenshot-based app context). Never without an API key, and
+    /// never in local mode unless the user opted into cloud cleanup.
+    var shouldUseCloudLLM: Bool {
+        guard !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        return !isLocalEngineActive || cloudCleanupEnabled
+    }
+
     func makeTranscriptionService() throws -> any AudioTranscribing {
         #if canImport(WhisperKit)
         if useLocalEngine {
@@ -1149,6 +1174,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
         )
         let capturedCustomVocabulary = customVocabulary
         let capturedCustomSystemPrompt = customSystemPrompt
+        let capturedUseCloudLLM = shouldUseCloudLLM
 
         Task {
             do {
@@ -1173,7 +1199,8 @@ final class AppState: ObservableObject, @unchecked Sendable {
                     postProcessingService: postProcessingService,
                     customVocabulary: capturedCustomVocabulary,
                     customSystemPrompt: capturedCustomSystemPrompt,
-                    outputLanguage: self.outputLanguage
+                    outputLanguage: self.outputLanguage,
+                    useCloudLLM: capturedUseCloudLLM
                 )
                 finalTranscript = result.finalTranscript
                 processingStatus = Self.statusMessage(
@@ -2357,6 +2384,8 @@ final class AppState: ObservableObject, @unchecked Sendable {
         case postProcessingFailedFallback
         case commandModeSucceeded(invocation: CommandInvocation)
         case commandModeFailedFallback(invocation: CommandInvocation)
+        case localCleanup
+        case commandModeRequiresCloud(invocation: CommandInvocation)
 
         func statusMessage(isRetry: Bool = false) -> String {
             switch self {
@@ -2374,6 +2403,10 @@ final class AppState: ObservableObject, @unchecked Sendable {
                 return "Edit mode succeeded (\(invocation.rawValue))"
             case .commandModeFailedFallback(let invocation):
                 return "Edit mode failed, using selected text (\(invocation.rawValue))"
+            case .localCleanup:
+                return "Cleaned up on-device"
+            case .commandModeRequiresCloud(let invocation):
+                return "Edit mode needs cloud cleanup, kept selected text (\(invocation.rawValue))"
             }
         }
     }
@@ -2385,7 +2418,8 @@ final class AppState: ObservableObject, @unchecked Sendable {
         postProcessingService: PostProcessingService,
         customVocabulary: String,
         customSystemPrompt: String,
-        outputLanguage: String = ""
+        outputLanguage: String = "",
+        useCloudLLM: Bool
     ) async -> (finalTranscript: String, outcome: TranscriptProcessingOutcome, prompt: String) {
         let trimmedRawTranscript = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -2394,6 +2428,9 @@ final class AppState: ObservableObject, @unchecked Sendable {
         }
 
         if case .command(let invocation, let selectedText) = intent {
+            guard useCloudLLM else {
+                return (selectedText, .commandModeRequiresCloud(invocation: invocation), "")
+            }
             do {
                 let result = try await postProcessingService.commandTransform(
                     selectedText: selectedText,
@@ -2413,7 +2450,11 @@ final class AppState: ObservableObject, @unchecked Sendable {
             os_log(.info, log: recordingLog, "Voice macro triggered: %{public}@", macro.command)
             return (macro.payload, .voiceMacro(command: macro.command), "")
         }
-        
+
+        guard useCloudLLM else {
+            return (LocalCleanupService().clean(trimmedRawTranscript), .localCleanup, "")
+        }
+
         do {
             let result = try await postProcessingService.postProcess(
                 transcript: trimmedRawTranscript,
@@ -2519,6 +2560,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
             preferredFallbackModel: postProcessingFallbackModel
         )
 
+            let useCloudLLM = self.shouldUseCloudLLM
             let activeRealtime = self.realtimeService
             self.realtimeService = nil
             self.audioRecorder.onPCM16Samples = nil
@@ -2580,7 +2622,8 @@ final class AppState: ObservableObject, @unchecked Sendable {
                         postProcessingService: postProcessingService,
                         customVocabulary: self.customVocabulary,
                         customSystemPrompt: self.customSystemPrompt,
-                        outputLanguage: self.outputLanguage
+                        outputLanguage: self.outputLanguage,
+                        useCloudLLM: useCloudLLM
                     )
                     try Task.checkCancellation()
 
@@ -2774,7 +2817,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
         // Realtime streaming is a cloud-only path. When the local on-device
         // engine is active, skip it so dictation stays 100% local (the
         // file-based local transcription runs on release instead).
-        guard !useLocalEngine else {
+        guard !isLocalEngineActive else {
             os_log(.info, log: recordingLog, "realtime streaming skipped — local engine is active")
             return
         }
@@ -2811,7 +2854,17 @@ final class AppState: ObservableObject, @unchecked Sendable {
 
     private func startContextCapture() {
         contextCaptureTask?.cancel()
+        contextCaptureTask = nil
         capturedContext = nil
+        // Screenshot + selected text only feed the cloud LLM. When it isn't
+        // allowed for this dictation, don't capture or send anything.
+        guard shouldUseCloudLLM else {
+            lastContextSummary = "App context not collected (on-device mode)"
+            lastPostProcessingStatus = ""
+            lastContextScreenshotDataURL = nil
+            lastContextScreenshotStatus = "Not captured (on-device mode)"
+            return
+        }
         lastContextSummary = "Collecting app context..."
         lastPostProcessingStatus = ""
         lastContextScreenshotDataURL = nil

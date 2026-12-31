@@ -107,7 +107,16 @@ struct SetupView: View {
     @StateObject private var testHotkeyHarness = SetupTestHotkeyHarness()
     @AppStorage("use_compact_overlay") private var useCompactOverlay = true
 
-    private let totalSteps: [SetupStep] = SetupStep.allCases
+    /// Steps that only matter for the cloud LLM: the Groq API key, the
+    /// screenshot permission used for cloud app context, and edit mode
+    /// (which rewrites selected text with the cloud LLM). With the on-device
+    /// engine they are skipped, so setup works with no account and no network.
+    private var skippedSteps: Set<SetupStep> {
+        appState.isLocalEngineActive ? [.apiKey, .screenRecording, .commandMode] : []
+    }
+    private var totalSteps: [SetupStep] {
+        SetupStep.allCases.filter { !skippedSteps.contains($0) }
+    }
     private var isCapturingShortcut: Bool {
         isCapturingHoldShortcut || isCapturingToggleShortcut || isCapturingCopyAgainShortcut
     }
@@ -1165,13 +1174,21 @@ struct SetupView: View {
     }
 
     private func previousStep(_ step: SetupStep) -> SetupStep {
-        let previous = SetupStep(rawValue: step.rawValue - 1)
-        return previous ?? .welcome
+        var rawValue = step.rawValue - 1
+        while let previous = SetupStep(rawValue: rawValue) {
+            if !skippedSteps.contains(previous) { return previous }
+            rawValue -= 1
+        }
+        return .welcome
     }
 
     private func nextStep(_ step: SetupStep) -> SetupStep {
-        let next = SetupStep(rawValue: step.rawValue + 1)
-        return next ?? .ready
+        var rawValue = step.rawValue + 1
+        while let next = SetupStep(rawValue: rawValue) {
+            if !skippedSteps.contains(next) { return next }
+            rawValue += 1
+        }
+        return .ready
     }
 
     func checkMicPermission() {
