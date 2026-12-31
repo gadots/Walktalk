@@ -534,7 +534,16 @@ final class AppState: ObservableObject, @unchecked Sendable {
     @Published var lastTranscript: String = ""
     @Published var errorMessage: String?
     @Published var statusText: String = "Ready"
-    @Published var hasAccessibility = false
+    @Published var hasAccessibility = false {
+        didSet {
+            // The event tap can't be created without Accessibility. When the
+            // user grants it while the app runs, start the shortcuts now
+            // instead of waiting for a relaunch.
+            if !oldValue && hasAccessibility && hotkeyMonitoringErrorMessage != nil {
+                restartHotkeyMonitoring()
+            }
+        }
+    }
     @Published var hotkeyMonitoringErrorMessage: String?
     @Published var isDebugOverlayActive = false
     @Published var selectedSettingsTab: SettingsTab? = .general
@@ -576,6 +585,10 @@ final class AppState: ObservableObject, @unchecked Sendable {
     private var transcribingAudioFileName: String?
     private var contextService: AppContextService
     private var contextCaptureTask: Task<AppContext?, Never>?
+    /// Identifies the transcription that may still update the UI and paste.
+    /// A cancelled transcription that finishes late must not paste its text
+    /// or clear the state of the dictation that replaced it.
+    private var activeTranscriptionSessionID: UUID?
     private var capturedContext: AppContext?
     private var hasShownScreenshotPermissionAlert = false
     private var audioDeviceObservers: [NSObjectProtocol] = []
@@ -1720,7 +1733,10 @@ final class AppState: ObservableObject, @unchecked Sendable {
         if isRecording {
             stopAndTranscribe()
         } else {
-            shortcutSessionController.beginManual(mode: .toggle)
+            shortcutSessionController.beginManual(
+                mode: .toggle,
+                armed: !hotkeyManager.hasPressedShortcutInputs
+            )
             startRecording(triggerMode: .toggle)
         }
     }
@@ -1765,6 +1781,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
 
         transcriptionTask?.cancel()
         transcriptionTask = nil
+        activeTranscriptionSessionID = nil
         contextCaptureTask?.cancel()
         contextCaptureTask = nil
         capturedContext = nil
@@ -2023,7 +2040,10 @@ final class AppState: ObservableObject, @unchecked Sendable {
                                 selectionSnapshot: pendingSelectionSnapshot,
                                 manualCommandRequested: pendingManualCommandRequested
                             ) else { return }
-                            strongSelf.shortcutSessionController.beginManual(mode: .toggle)
+                            strongSelf.shortcutSessionController.beginManual(
+                                mode: .toggle,
+                                armed: !strongSelf.hotkeyManager.hasPressedShortcutInputs
+                            )
                             strongSelf.applyAudioInterruptionIfNeeded()
                             strongSelf.beginRecording(triggerMode: .toggle)
                         } else {
@@ -2181,7 +2201,12 @@ final class AppState: ObservableObject, @unchecked Sendable {
                 try self.audioRecorder.startRecording(deviceUID: deviceUID)
                 os_log(.info, log: recordingLog, "audioRecorder.startRecording() done: %.3fms", (CFAbsoluteTimeGetCurrent() - t0) * 1000)
                 DispatchQueue.main.async {
-                    guard self.isRecording, self.activeRecordingTriggerMode != nil else { return }
+                    guard self.isRecording, self.activeRecordingTriggerMode != nil else {
+                        // The session ended while the mic was still starting.
+                        // Don't leave the microphone on with nobody listening.
+                        self.audioRecorder.cancelRecordingIfStillCapturing()
+                        return
+                    }
                     self.startContextCapture()
                     self.audioLevelCancellable = self.audioRecorder.$audioLevel
                         .receive(on: DispatchQueue.main)
@@ -2534,6 +2559,8 @@ final class AppState: ObservableObject, @unchecked Sendable {
                 self.refreshAvailableMicrophonesIfNeeded()
                 return
             }
+            let transcriptionSessionID = UUID()
+            self.activeTranscriptionSessionID = transcriptionSessionID
             self.transcriptionTask = Task {
                 defer {
                     activeRealtime?.cancel()
@@ -2558,7 +2585,8 @@ final class AppState: ObservableObject, @unchecked Sendable {
                     let bootstrapTranscript = parsedTranscript.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !bootstrapTranscript.isEmpty {
                         await MainActor.run { [weak self] in
-                            self?.lastTranscript = bootstrapTranscript
+                            guard let self, self.activeTranscriptionSessionID == transcriptionSessionID else { return }
+                            self.lastTranscript = bootstrapTranscript
                         }
                     }
                     let appContext: AppContext
@@ -2585,7 +2613,9 @@ final class AppState: ObservableObject, @unchecked Sendable {
                     try Task.checkCancellation()
 
                     await MainActor.run {
-                        guard self.isTranscribing else { return }
+                        guard self.isTranscribing,
+                              self.activeTranscriptionSessionID == transcriptionSessionID else { return }
+                        self.activeTranscriptionSessionID = nil
                         self.lastContextSummary = appContext.contextSummary
                         self.lastContextScreenshotDataURL = appContext.screenshotDataURL
                         self.lastContextScreenshotStatus = appContext.screenshotError
@@ -2672,6 +2702,8 @@ final class AppState: ObservableObject, @unchecked Sendable {
                     }
                 } catch is CancellationError {
                     await MainActor.run {
+                        guard self.activeTranscriptionSessionID == transcriptionSessionID else { return }
+                        self.activeTranscriptionSessionID = nil
                         self.transcriptionTask = nil
                         self.endCriticalDictationActivity()
                     }
@@ -2685,7 +2717,9 @@ final class AppState: ObservableObject, @unchecked Sendable {
                         resolvedContext = self.fallbackContextAtStop()
                     }
                     await MainActor.run {
-                        guard self.isTranscribing else { return }
+                        guard self.isTranscribing,
+                              self.activeTranscriptionSessionID == transcriptionSessionID else { return }
+                        self.activeTranscriptionSessionID = nil
                         self.transcriptionTask = nil
                         self.transcribingAudioFileName = nil
                         self.errorMessage = error.localizedDescription
