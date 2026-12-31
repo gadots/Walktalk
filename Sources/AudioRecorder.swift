@@ -692,6 +692,29 @@ final class AudioRecorder: NSObject, ObservableObject, AVCaptureAudioDataOutputS
         }
     }
 
+    /// Cancel a capture that is still running when nobody wants it any more:
+    /// e.g. a quick tap where stop was queued before start finished, so stop
+    /// found nothing and start then opened the mic. Runs on the session
+    /// queue, so a stop that is already queued always wins.
+    func cancelRecordingIfStillCapturing() {
+        sessionQueue.async {
+            guard self._recording.withLock({ $0 }) else { return }
+            os_log(.info, log: recordingLog, "Cancelling orphaned capture (start finished after stop)")
+            self.cancelWatchdog()
+            self.teardownSessionLocked()
+            let discardURL = self.finishAudioFileLocked(discard: true)
+            self._recording.withLock { $0 = false }
+            self.liveLevelNormalizerLock.withLock { $0.reset() }
+            if let discardURL {
+                try? FileManager.default.removeItem(at: discardURL)
+            }
+            DispatchQueue.main.async {
+                self.isRecording = false
+                self.audioLevel = 0.0
+            }
+        }
+    }
+
     func cancelRecording() {
         sessionQueue.async {
             self.cancelWatchdog()

@@ -68,9 +68,13 @@ final class DictationShortcutSessionController {
         }
     }
 
-    func beginManual(mode: RecordingTriggerMode) {
+    /// Start a session that wasn't started by a shortcut press (menu item,
+    /// microphone permission grant). Pass `armed: true` when no shortcut key
+    /// is currently held, so the next toggle press stops recording instead of
+    /// being swallowed as the "release" of a press that never happened.
+    func beginManual(mode: RecordingTriggerMode, armed: Bool = false) {
         activeMode = mode
-        toggleStopArmed = false
+        toggleStopArmed = mode == .toggle && armed
     }
 
     func forceToggleMode() {
