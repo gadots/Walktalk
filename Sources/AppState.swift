@@ -974,13 +974,50 @@ final class AppState: ObservableObject, @unchecked Sendable {
         return UserDefaults.standard.bool(forKey: "walktalk_use_local_engine")
     }
 
+    #if canImport(WhisperKit)
+    private let localEngineLock = NSLock()
+    private var cachedLocalEngine: LocalTranscriptionEngine?
+
+    /// One on-device engine for the whole app, so the Whisper model is loaded
+    /// once instead of on every dictation. Rebuilt only when the model or the
+    /// transcription language changes.
+    func sharedLocalEngine() -> LocalTranscriptionEngine {
+        let modelName = (UserDefaults.standard.string(forKey: "walktalk_local_model") ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let language = resolvedTranscriptionLanguage
+        localEngineLock.lock()
+        defer { localEngineLock.unlock() }
+        if let cachedLocalEngine,
+           cachedLocalEngine.modelName == modelName,
+           cachedLocalEngine.language == language {
+            return cachedLocalEngine
+        }
+        let engine = LocalTranscriptionEngine(modelName: modelName, language: language)
+        cachedLocalEngine = engine
+        return engine
+    }
+    #endif
+
+    /// Start loading the on-device model while the user is still speaking, so
+    /// the first dictation after launch doesn't pay the whole load on release.
+    func prewarmLocalEngineIfNeeded() {
+        #if canImport(WhisperKit)
+        guard useLocalEngine else { return }
+        let engine = sharedLocalEngine()
+        Task.detached(priority: .userInitiated) {
+            do {
+                try await engine.prepare()
+            } catch {
+                os_log(.error, log: recordingLog, "Local engine prewarm failed: %{public}@", error.localizedDescription)
+            }
+        }
+        #endif
+    }
+
     func makeTranscriptionService() throws -> any AudioTranscribing {
         #if canImport(WhisperKit)
         if useLocalEngine {
-            return LocalTranscriptionEngine(
-                modelName: UserDefaults.standard.string(forKey: "walktalk_local_model") ?? "",
-                language: resolvedTranscriptionLanguage
-            )
+            return sharedLocalEngine()
         }
         #endif
         return try TranscriptionService(
@@ -2182,6 +2219,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
                 os_log(.info, log: recordingLog, "audioRecorder.startRecording() done: %.3fms", (CFAbsoluteTimeGetCurrent() - t0) * 1000)
                 DispatchQueue.main.async {
                     guard self.isRecording, self.activeRecordingTriggerMode != nil else { return }
+                    self.prewarmLocalEngineIfNeeded()
                     self.startContextCapture()
                     self.audioLevelCancellable = self.audioRecorder.$audioLevel
                         .receive(on: DispatchQueue.main)
