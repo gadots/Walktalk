@@ -246,26 +246,8 @@ class TranscriptionService {
 
     // Whisper-large-v3 hallucinates common short phrases on silence/background
     // noise. Drop them when whisper itself reports a high no_speech_prob.
-    // Add a new (phrase, minNoSpeechProb) pair here to filter more hallucinations.
-    //
-    // Thresholds tuned on ~500 samples from quiet and noisy environments, including
-    // both positive cases (real "thank you" speech) and empty-audio cases. Kept
-    // conservative to minimize false positives (filtering real user speech).
-    // Normal speech included audios have very low no_speech_prob.
-    private let hallucinationPhrases = [
-        "thank you",
-        "thank you for watching",
-        "thank you very much",
-        "thank you so much",
-        "thanks for watching",
-        "please subscribe",
-        "like and subscribe",
-        "subtitles by",
-        "subtitles by the amara.org community",
-        "you"
-    ]
-
-    private let hallucinationNoSpeechThreshold = 0.1
+    // The phrase list and threshold are shared with the on-device engine in
+    // `WhisperHallucinationFilter` (English and Spanish).
 
     private func parseTranscript(from data: Data) throws -> String {
         if let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -289,11 +271,9 @@ class TranscriptionService {
     }
 
     private func isHallucination(text: String, json: [String: Any]) -> Bool {
-        let normalized = text
-            .lowercased()
-            .trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespacesAndNewlines))
-        guard hallucinationPhrases.contains(normalized) else {
-            return false
+        let normalized = WhisperHallucinationFilter.normalize(text)
+        guard WhisperHallucinationFilter.phrases.contains(normalized) else {
+            return WhisperHallucinationFilter.isLikelyHallucination(text: text, noSpeechProb: nil)
         }
 
         guard let segments = json["segments"] as? [[String: Any]] else {
@@ -315,7 +295,7 @@ class TranscriptionService {
             )
             return false
         }
-        return noSpeechProb >= hallucinationNoSpeechThreshold
+        return noSpeechProb >= WhisperHallucinationFilter.noSpeechThreshold
     }
 }
 
