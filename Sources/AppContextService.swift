@@ -527,27 +527,9 @@ Selected text: \(selectedText ?? "None")
             }
         }
 
-        guard let fullScreenImage = CGWindowListCreateImage(
-            CGRect.infinite,
-            .optionOnScreenOnly,
-            kCGNullWindowID,
-            [.bestResolution]
-        ) else {
-            return (nil, nil, "Could not capture screenshot from the active window")
-        }
-
-        if let croppedImage = croppedWhitespaceImage(from: fullScreenImage),
-           let dataURL = convertImageToDataURL(
-            croppedImage,
-            mimeType: "image/jpeg",
-            fileType: .jpeg,
-            compression: screenshotCompressionPrimary,
-            maxDimension: screenshotMaxDimension
-        ) {
-            return (dataURL, "image/jpeg", nil)
-        }
-
-        return (nil, nil, "Could not capture screenshot within size limits")
+        // Never fall back to capturing every display: that could send
+        // unrelated windows (password managers, chats) to the context model.
+        return (nil, nil, "Could not find the focused window to capture")
     }
 
     private func captureWindowImage(

@@ -41,6 +41,8 @@
 Flags de `UserDefaults`:
 - `walktalk_use_local_engine` (Bool, default **true**) — local vs cloud.
 - `walktalk_local_model` (String) — id del modelo WhisperKit (vacío = default del device).
+- `walktalk_cloud_cleanup_enabled` (Bool, default **false**) — con el motor local, permite
+  igual el cleanup/contexto con el LLM cloud (envía transcript y screenshot al proveedor).
 
 ## Build
 
@@ -74,8 +76,8 @@ make run      # raw swiftc, como freeflow. canImport(WhisperKit)=false → usa e
 
 - **Verificar la API exacta de WhisperKit** (`transcribe(audioPath:decodeOptions:)` y el
   tipo de retorno) contra la versión que se fije en `Package.swift`.
-- **Cablear `LocalCleanupService`** en `AppState.processTranscript` como default cuando el
-  motor local está activo (hoy el post-proceso sigue usando `PostProcessingService` cloud;
-  para offline total, desactivar post-processing en settings o invocar el cleanup local).
+- ~~Cablear `LocalCleanupService`~~ hecho: con el motor local activo, `processTranscript` usa
+  el cleanup local y no llama al LLM cloud ni captura screenshot/contexto. El LLM cloud solo se
+  usa si hay API key y (motor cloud o `walktalk_cloud_cleanup_enabled = true`).
 - **Settings UI**: agregar selector de motor (local/cloud), modelo Whisper y toggle de
   cleanup; ocultar los campos de API key de Groq cuando el motor es local.
